@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OChecksum
+Comment=Hashing, manifests, integrity verification and duplicate finder
+Exec=OChecksum
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=OForensics;
+Keywords=OChecksum;owlsec;security;hash;md5;sha256;manifest;sfv;integrity;
+StartupNotify=true
