@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -72,6 +73,7 @@ func hashFile(ctx context.Context, path string, list []*algo, prog *progressTrac
 
 type fileEntry struct {
 	path, rel string
+	id        [2]uint64 // device and inode
 	size      int64
 	mod       time.Time
 }
@@ -91,6 +93,55 @@ func excluded(name string) bool {
 	return false
 }
 
+// leftOut collects what the walks of this run passed over on purpose.
+var leftOut []string
+
+func leftText(left map[string]int) []string {
+	var out []string
+	for name, n := range left {
+		out = append(out, fmt.Sprintf("%s × %d", name, n))
+	}
+	sort.Strings(out)
+	if len(out) > 8 {
+		out = append(out[:8], fmt.Sprintf("… %d more", len(left)-8))
+	}
+	return out
+}
+
+func inodeOf(info os.FileInfo) [2]uint64 {
+	if s, ok := info.Sys().(*syscall.Stat_t); ok {
+		return [2]uint64{uint64(s.Dev), s.Ino}
+	}
+	return [2]uint64{}
+}
+
+// walkNotes says in the report what was left out and what could not be read;
+// unreadable entries make the exit status 1.
+func walkNotes(r *Report, problems []string, res ...[]hashResult) int {
+	if len(leftOut) > 0 {
+		r.Note("Left out (exclude patterns, hidden files, links): " + strings.Join(leftOut, ", "))
+	}
+	leftOut = nil
+	for _, list := range res {
+		for _, h := range list {
+			if h.err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", h.rel, h.err))
+			}
+		}
+	}
+	for i, p := range problems {
+		if i >= 5 {
+			r.Note(fmt.Sprintf("… and %d more.", len(problems)-5))
+			break
+		}
+		r.Note("Could not be read: " + p)
+	}
+	if len(problems) > 0 && r.exitCode == 0 {
+		r.exitCode = 1
+	}
+	return len(problems)
+}
+
 // walkTree lists regular files under root (sorted), honouring exclude rules.
 func walkTree(ctx context.Context, root string, include string) ([]fileEntry, []string, error) {
 	st, err := os.Stat(root)
@@ -100,8 +151,12 @@ func walkTree(ctx context.Context, root string, include string) ([]fileEntry, []
 	if !st.IsDir() {
 		return []fileEntry{{path: root, rel: filepath.Base(root), size: st.Size(), mod: st.ModTime()}}, nil, nil
 	}
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real // a link to a folder means the folder
+	}
 	var files []fileEntry
 	var problems []string
+	left := map[string]int{}
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -114,10 +169,14 @@ func walkTree(ctx context.Context, root string, include string) ([]fileEntry, []
 			return nil
 		}
 		if p != root && excluded(d.Name()) {
+			left[d.Name()]++
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			left["symbolic links"]++
 		}
 		if d.IsDir() || !d.Type().IsRegular() {
 			return nil
@@ -133,9 +192,10 @@ func walkTree(ctx context.Context, root string, include string) ([]fileEntry, []
 			return nil
 		}
 		rel, _ := filepath.Rel(root, p)
-		files = append(files, fileEntry{path: p, rel: filepath.ToSlash(rel), size: info.Size(), mod: info.ModTime()})
+		files = append(files, fileEntry{path: p, rel: filepath.ToSlash(rel), size: info.Size(), mod: info.ModTime(), id: inodeOf(info)})
 		return nil
 	})
+	leftOut = append(leftOut, leftText(left)...)
 	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 	return files, problems, err
 }
@@ -251,19 +311,15 @@ func runHashTree(ctx context.Context, root string, a *algo, include string, show
 	var rows [][]string
 	var body strings.Builder
 	failed := 0
-	for i, h := range res {
+	for _, h := range res {
 		total += h.size
 		if h.err != nil {
 			failed++
-			if i < 500 {
-				rows = append(rows, []string{color("ERROR", cRed), h.rel, humanBytes(float64(h.size))})
-			}
+			rows = append(rows, []string{color("ERROR", cRed), h.rel, humanBytes(float64(h.size))})
 			continue
 		}
 		fmt.Fprintf(&body, "%s  %s\n", h.sums[a.name], h.rel)
-		if i < 500 {
-			rows = append(rows, []string{h.sums[a.name], h.rel, humanBytes(float64(h.size))})
-		}
+		rows = append(rows, []string{h.sums[a.name], h.rel, humanBytes(float64(h.size))})
 	}
 	r.AddHL("Files", groupDigits(int64(len(res))))
 	r.Add("Algorithm", a.tag)
@@ -272,17 +328,8 @@ func runHashTree(ctx context.Context, root string, a *algo, include string, show
 	if failed > 0 {
 		r.AddRaw("Unreadable", strconv.Itoa(failed), float64(failed), "", false)
 	}
-	r.SetTable([]string{"Digest", "Path", "Size"}, rows)
-	if len(res) > 500 {
-		r.Note(fmt.Sprintf("Table shows 500 of %s files — save the report or create a manifest for all.", groupDigits(int64(len(res)))))
-	}
-	for i, p := range problems {
-		if i >= 5 {
-			r.Note(fmt.Sprintf("… and %d more access problems.", len(problems)-5))
-			break
-		}
-		r.Note("Skipped: " + p)
-	}
+	r.SetLong([]string{"Digest", "Path", "Size"}, rows, 500)
+	walkNotes(r, problems, res)
 	r.Copy = body.String()
 	return r, res, nil
 }

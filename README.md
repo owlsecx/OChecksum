@@ -4,17 +4,17 @@
 many algorithms · checksum manifests · compare · duplicates · HMAC · identify · speed</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000" alt="Platform Linux"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000" alt="Category OForensics"/>
-  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000" alt="License GPL-3.0-only"/>
-  <img src="https://img.shields.io/badge/Go-1.21%2B-0a0a0a?style=flat-square&labelColor=b30000" alt="Go 1.21+"/>
-  <img src="https://img.shields.io/badge/Deps-stdlib%20only-0a0a0a?style=flat-square&labelColor=b30000" alt="Deps stdlib only"/>
-  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000" alt="OwlSec Toolkit"/>
-  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000" alt="Version 1.0"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0--only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Go-1.21%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Deps-stdlib%20only-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/OwlSec-Toolkit-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
 <p align="center">
-  <a href="https://github.com/owlsecx/OChecksum/releases/tag/v1.0"><b>⬇️ Download v1.0</b></a> ·
+  <a href="https://github.com/owlsecx/OChecksum/releases/tag/v2.0.0"><b>⬇️ Download v2.0.0</b></a> ·
   <a href="https://owlsec.org"><b>owlsec.org</b></a>
 </p>
 
@@ -55,6 +55,7 @@ without juggling five commands. That is OChecksum.
 - **HMAC** with a key; **identify** a hash by length/shape
 - **Speed** benchmark across algorithms
 - JSON output; interactive menu + CLI
+- Files that cannot be read, skipped folders and hard links are named, never passed over in silence
 
 ---
 
@@ -69,7 +70,7 @@ without juggling five commands. That is OChecksum.
 ## 📥 Install / Download
 
 **Prebuilt Linux x86-64 binary** — download `OChecksum` from the
-[v1.0 release](https://github.com/owlsecx/OChecksum/releases/tag/v1.0):
+[v2.0.0 release](https://github.com/owlsecx/OChecksum/releases/tag/v2.0.0):
 
 ```bash
 chmod +x OChecksum
@@ -98,6 +99,8 @@ OChecksum --compare a.bin b.bin
 OChecksum --hmac file.bin --key secret -a sha256
 OChecksum --identify 5d41402abc4b2a76b9719d911017c592
 OChecksum --version            # print version and exit
+
+OChecksum --verify SHA256SUMS --save check.html   # one self-contained page
 ```
 
 `--help` lists every option.
@@ -124,9 +127,11 @@ doc.go
 formatting_stats.go
 hashing_engine.go
 help_box.go
+html.go
 input_cancellation.go
 interactive_modules.go
 main_menu_entry_point.go
+report_html.go
 manifests.go
 settings_tool_items_common_items.go
 ui_primitives.go

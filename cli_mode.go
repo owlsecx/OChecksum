@@ -44,11 +44,20 @@ func cliUsage() {
 	u.F("-j, --workers N", "Parallel workers")
 	u.H("Output")
 	u.F("--json", "Print the report as JSON")
-	u.F("--save FILE", "Also save the report (.json → JSON)")
+	u.F("--save FILE", "Also save the report (.txt .json .html)")
 	u.F("--no-color", "Disable ANSI colours")
 	u.F("--version", "Show version")
+	u.F("-h, --help", "Show this help")
 	u.P("")
 	u.P("Exit status: 0 = OK, 1 = mismatch / missing / different, 2 = usage error.")
+}
+
+// notesToStderr is for plain output that goes into a file or a pipe.
+func notesToStderr(r *Report) int {
+	for _, n := range r.Notes {
+		fmt.Fprintln(os.Stderr, appName+": "+n)
+	}
+	return r.exitCode
 }
 
 func cliMain(args []string) int {
@@ -125,6 +134,8 @@ func cliMain(args []string) int {
 		table([]string{"Name", "Tag", "Size", "Type"}, rows, []string{cGreen, cWhite, cDim, cDim})
 		return 0
 	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 	a := findAlgo(CFG.Algo)
 	if algoS != "" {
 		if a = findAlgo(algoS); a == nil {
@@ -164,33 +175,36 @@ func cliMain(args []string) int {
 		if key == "" {
 			return cliFail("--hmac needs --key")
 		}
-		r, err = runHMAC(ctx, cleanPath(hmacF), text, parseKey(key), a)
-	case text != "":
+		var k []byte
+		if k, err = parseKey(key); err == nil {
+			r, err = runHMAC(ctx, cleanPath(hmacF), text, k, a)
+		}
+	case given["text"]:
 		listA := []*algo{a}
 		if algoS == "" && len(pos) == 0 && jsonOut {
 			listA = algos
 		}
 		r = runHashText(text, listA)
-		if !jsonOut && len(listA) == 1 {
+		if !jsonOut && saveFile == "" && len(listA) == 1 {
 			fmt.Println(r.Copy)
 			return 0
 		}
 	case tree != "":
 		r, _, err = runHashTree(ctx, cleanPath(tree), a, include, show)
-		if err == nil && !jsonOut && !stdoutTTY {
+		if err == nil && !jsonOut && saveFile == "" && !stdoutTTY {
 			fmt.Print(r.Copy)
-			return 0
+			return notesToStderr(r)
 		}
 	case create != "":
 		if !map[string]bool{"gnu": true, "bsd": true, "sfv": true, "json": true}[format] {
 			return cliFail("--format must be gnu, bsd, sfv or json")
 		}
 		var content string
-		r, content, err = runCreateManifest(ctx, cleanPath(create), a, format, include, show)
+		r, content, err = runCreateManifest(ctx, cleanPath(create), a, format, include, cleanPath(out), show)
 		if err == nil {
 			if out == "" {
 				fmt.Print(content)
-				return 0
+				return notesToStderr(r)
 			}
 			if err = os.WriteFile(cleanPath(out), []byte(content), 0o644); err == nil {
 				r.Add("Saved to", out)
@@ -243,6 +257,22 @@ func cliMain(args []string) int {
 	case len(pos) > 0:
 		// sha256sum-compatible output
 		code := 0
+		if jsonOut || saveFile != "" {
+			var rows [][]string
+			r = newReport("Hash Files", strings.Join(pos, ", "))
+			r.Add("Algorithm", a.tag)
+			for _, p := range pos {
+				sums, n, err := hashFile(ctx, cleanPath(p), []*algo{a}, nil)
+				if err != nil {
+					r.exitCode = 1
+					rows = append(rows, []string{"ERROR", p, err.Error()})
+					continue
+				}
+				rows = append(rows, []string{sums[a.name], p, humanBytes(float64(n))})
+			}
+			r.SetTable([]string{"Digest", "File", "Size"}, rows)
+			return cliFinish(r, nil, jsonOut, saveFile)
+		}
 		for _, p := range pos {
 			sums, _, err := hashFile(ctx, cleanPath(p), []*algo{a}, nil)
 			if err != nil {

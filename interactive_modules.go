@@ -104,7 +104,7 @@ func moduleCreate(ctx context.Context) {
 	if f != "sfv" {
 		a = chooseAlgo("Algorithm # or name", false)
 	}
-	r, content, err := runCreateManifest(ctx, root, a, f, include, true)
+	r, content, err := runCreateManifest(ctx, root, a, f, include, filepath.Join(root, defaultManifestName(a, f)), true)
 	if !handleErr(err) {
 		return
 	}
@@ -187,7 +187,10 @@ func moduleHMAC(ctx context.Context) {
 	} else {
 		text = askRaw("Message text")
 	}
-	key := parseKey(askRequired("Key (text, or hex:… / 0x…)"))
+	key, err := parseKey(askRequired("Key (text, or hex:… / 0x…)"))
+	if !handleErr(err) {
+		return
+	}
 	var a *algo
 	for a == nil || !a.crypto {
 		a = chooseAlgo("Algorithm # or name", false)

@@ -125,7 +125,7 @@ func runCompare(ctx context.Context, a, b string, show bool) (*Report, error) {
 		if !ok {
 			mark = color("✘", cRed)
 		}
-		rows = append(rows, []string{al.tag, trunc(sa[al.name], 34), trunc(sb[al.name], 34), mark})
+		rows = append(rows, []string{al.tag, sa[al.name], sb[al.name], mark})
 	}
 	rows = append(rows, []string{"Size", groupDigits(na), groupDigits(nb), map[bool]string{true: color("✔", cGreen), false: color("✘", cRed)}[na == nb]})
 	r.Add("Size A", groupDigits(na)+" bytes")
@@ -140,16 +140,20 @@ func runCompare(ctx context.Context, a, b string, show bool) (*Report, error) {
 		r.exitCode = 1
 	}
 	r.SetTable([]string{"Algorithm", "File A", "File B", "Match"}, rows)
+	r.colorRows = nil
+	for _, row := range rows { // the screen shows the start of a digest, a report all of it
+		r.colorRows = append(r.colorRows, []string{row[0], trunc(row[1], 34), trunc(row[2], 34), row[3]})
+	}
 	return r, nil
 }
 
 func runDirDiff(ctx context.Context, dirA, dirB string, show bool) (*Report, error) {
 	a := findAlgo("sha256")
-	filesA, _, err := walkTree(ctx, dirA, "")
+	filesA, probA, err := walkTree(ctx, dirA, "")
 	if err != nil {
 		return nil, err
 	}
-	filesB, _, err := walkTree(ctx, dirB, "")
+	filesB, probB, err := walkTree(ctx, dirB, "")
 	if err != nil {
 		return nil, err
 	}
@@ -162,13 +166,19 @@ func runDirDiff(ctx context.Context, dirA, dirB string, show bool) (*Report, err
 		return nil, ctx.Err()
 	}
 	mapA, mapB := map[string]string{}, map[string]string{}
+	unreadable := map[string]bool{} // on one side: nothing can be said about the file
+	for _, h := range append(append([]hashResult{}, resA...), resB...) {
+		if h.err != nil {
+			unreadable[h.rel] = true
+		}
+	}
 	for _, h := range resA {
-		if h.err == nil {
+		if h.err == nil && !unreadable[h.rel] {
 			mapA[h.rel] = h.sums[a.name]
 		}
 	}
 	for _, h := range resB {
-		if h.err == nil {
+		if h.err == nil && !unreadable[h.rel] {
 			mapB[h.rel] = h.sums[a.name]
 		}
 	}
@@ -196,6 +206,7 @@ func runDirDiff(ctx context.Context, dirA, dirB string, show bool) (*Report, err
 			continue
 		}
 		if olds, ok := byHashA[hb]; ok {
+			sort.Strings(olds)
 			for _, o := range olds {
 				if _, still := mapB[o]; !still && !renamedFrom[o] {
 					renamedFrom[o] = true
@@ -228,7 +239,10 @@ func runDirDiff(ctx context.Context, dirA, dirB string, show bool) (*Report, err
 	r.AddRaw("Added", groupDigits(int64(added)), float64(added), "", false)
 	r.AddRaw("Removed", groupDigits(int64(removed)), float64(removed), "", false)
 	r.AddRaw("Renamed / moved", groupDigits(int64(renamed)), float64(renamed), "", false)
-	if modified+added+removed+renamed == 0 {
+	unread := walkNotes(r, append(probA, probB...), resA, resB)
+	if modified+added+removed+renamed == 0 && unread > 0 {
+		r.AddHL("Result", color(fmt.Sprintf("NOT COMPLETE — %d could not be read", unread), cRed+cBold))
+	} else if modified+added+removed+renamed == 0 {
 		r.AddHL("Result", "DIRECTORIES MATCH")
 	} else {
 		r.AddHL("Result", fmt.Sprintf("%d difference(s)", modified+added+removed+renamed))
@@ -241,7 +255,7 @@ func runDirDiff(ctx context.Context, dirA, dirB string, show bool) (*Report, err
 }
 
 func runDupes(ctx context.Context, root string, minSize int64, show bool) (*Report, error) {
-	files, _, err := walkTree(ctx, root, "")
+	files, problems, err := walkTree(ctx, root, "")
 	if err != nil {
 		return nil, err
 	}
@@ -283,8 +297,12 @@ func runDupes(ctx context.Context, root string, minSize int64, show bool) (*Repo
 		}
 		sort.Slice(g, func(i, j int) bool { return g[i].rel < g[j].rel })
 		list = append(list, grp{g[0].size, g[0].sums[a.name], g})
-		wasted += g[0].size * int64(len(g)-1)
-		dupFiles += len(g) - 1
+		real := map[[2]uint64]bool{} // hard links share their space
+		for _, f := range g {
+			real[f.id] = true
+		}
+		wasted += g[0].size * int64(len(real)-1)
+		dupFiles += len(real) - 1
 	}
 	sort.Slice(list, func(i, j int) bool {
 		return list[i].size*int64(len(list[i].files)) > list[j].size*int64(len(list[j].files))
@@ -301,23 +319,25 @@ func runDupes(ctx context.Context, root string, minSize int64, show bool) (*Repo
 		fmt.Fprintf(&body, "# %s × %d  %s\n", humanBytes(float64(g.size)), len(g.files), g.hash)
 		for j, f := range g.files {
 			fmt.Fprintf(&body, "  %s\n", f.rel)
-			if i < 60 {
-				label := ""
-				if j == 0 {
-					label = fmt.Sprintf("%d · %s × %d", i+1, humanBytes(float64(g.size)), len(g.files))
-				}
-				rows = append(rows, []string{label, f.rel})
+			label, note := "", ""
+			if j == 0 {
+				label = fmt.Sprintf("%d · %s × %d", i+1, humanBytes(float64(g.size)), len(g.files))
 			}
+			for _, before := range g.files[:j] {
+				if before.id == f.id {
+					note = "hard link of " + before.rel
+					break
+				}
+			}
+			rows = append(rows, []string{label, f.rel, note})
 		}
 	}
 	if len(rows) > 0 {
-		r.SetTable([]string{"Group", "File"}, rows)
+		r.SetLong([]string{"Group", "File", "Note"}, rows, 200)
 	} else {
 		r.Note("No duplicate files found.")
 	}
-	if len(list) > 60 {
-		r.Note(fmt.Sprintf("Showing 60 of %d groups — save the report for the full list.", len(list)))
-	}
+	walkNotes(r, problems, res)
 	r.Body = ""
 	r.Copy = body.String()
 	return r, nil
@@ -354,18 +374,20 @@ func runHMAC(ctx context.Context, path, text string, key []byte, a *algo) (*Repo
 	return r, nil
 }
 
-func parseKey(s string) []byte {
+func parseKey(s string) ([]byte, error) {
 	low := strings.ToLower(s)
 	if strings.HasPrefix(low, "hex:") || strings.HasPrefix(low, "0x") {
 		t := s[strings.Index(s, ":")+1:]
 		if strings.HasPrefix(low, "0x") {
 			t = s[2:]
 		}
-		if b, err := hex.DecodeString(strings.ReplaceAll(t, " ", "")); err == nil {
-			return b
+		b, err := hex.DecodeString(strings.ReplaceAll(t, " ", ""))
+		if err != nil {
+			return nil, fmt.Errorf("the key says it is hexadecimal but is not: %v", err)
 		}
+		return b, nil
 	}
-	return []byte(s)
+	return []byte(s), nil
 }
 
 var identifyRules = []struct {

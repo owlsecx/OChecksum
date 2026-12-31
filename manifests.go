@@ -19,10 +19,10 @@ import (
 var manifestFormats = []string{"gnu", "bsd", "sfv", "json"}
 
 func gnuEscape(name string) (string, bool) {
-	if !strings.ContainsAny(name, "\\\n") {
+	if !strings.ContainsAny(name, "\\\n\r") {
 		return name, false
 	}
-	return strings.NewReplacer("\\", "\\\\", "\n", "\\n").Replace(name), true
+	return strings.NewReplacer("\\", "\\\\", "\n", "\\n", "\r", "\\r").Replace(name), true
 }
 
 func buildManifest(res []hashResult, a *algo, format, root string) (string, int) {
@@ -163,7 +163,7 @@ func parseManifest(path string, force *algo) ([]manifestEntry, string, error) {
 		if m := gnuRe.FindStringSubmatch(t); m != nil {
 			name := m[3]
 			if m[1] == `\` {
-				name = strings.NewReplacer(`\\`, `\`, `\n`, "\n").Replace(name)
+				name = strings.NewReplacer(`\\`, `\`, `\n`, "\n", `\r`, "\r").Replace(name)
 			}
 			a := force
 			if a == nil {
@@ -193,13 +193,21 @@ func parseManifest(path string, force *algo) ([]manifestEntry, string, error) {
 	return out, format, nil
 }
 
-func runCreateManifest(ctx context.Context, root string, a *algo, format, include string, show bool) (*Report, string, error) {
+func runCreateManifest(ctx context.Context, root string, a *algo, format, include, target string, show bool) (*Report, string, error) {
 	if format == "sfv" {
 		a = findAlgo("crc32")
 	}
 	files, problems, err := walkTree(ctx, root, include)
 	if err != nil {
 		return nil, "", err
+	}
+	if st, err := os.Stat(target); target != "" && err == nil { // the list being written again is no part of itself
+		for i, f := range files {
+			if fi, err := os.Stat(f.path); err == nil && os.SameFile(st, fi) {
+				files = append(files[:i], files[i+1:]...)
+				break
+			}
+		}
 	}
 	if len(files) == 0 {
 		return nil, "", errors.New("no files found")
@@ -217,12 +225,7 @@ func runCreateManifest(ctx context.Context, root string, a *algo, format, includ
 	if failed := len(res) - n; failed > 0 {
 		r.Note(fmt.Sprintf("%d file(s) could not be read and are not in the manifest.", failed))
 	}
-	for i, p := range problems {
-		if i >= 5 {
-			break
-		}
-		r.Note("Skipped: " + p)
-	}
+	walkNotes(r, problems, res)
 	r.Copy = content
 	return r, content, nil
 }
@@ -247,6 +250,12 @@ func runVerify(ctx context.Context, manifest, base string, force *algo, findNew,
 	if base == "" {
 		base = filepath.Dir(manifest)
 	}
+	where := func(name string) string {
+		if filepath.IsAbs(name) { // sha256sum /etc/hosts writes the whole path
+			return name
+		}
+		return filepath.Join(base, filepath.FromSlash(name))
+	}
 	type vres struct {
 		e      manifestEntry
 		status string
@@ -255,7 +264,7 @@ func runVerify(ctx context.Context, manifest, base string, force *algo, findNew,
 	results := make([]vres, len(entries))
 	var total int64
 	for _, e := range entries {
-		if st, err := os.Stat(filepath.Join(base, filepath.FromSlash(e.name))); err == nil {
+		if st, err := os.Stat(where(e.name)); err == nil {
 			total += st.Size()
 		}
 	}
@@ -268,7 +277,7 @@ func runVerify(ctx context.Context, manifest, base string, force *algo, findNew,
 			defer wg.Done()
 			for i := range jobs {
 				e := entries[i]
-				p := filepath.Join(base, filepath.FromSlash(e.name))
+				p := where(e.name)
 				sums, _, err := hashFile(ctx, p, []*algo{e.algo}, prog)
 				switch {
 				case errors.Is(err, fs.ErrNotExist):
@@ -305,25 +314,27 @@ func runVerify(ctx context.Context, manifest, base string, force *algo, findNew,
 	for _, v := range results {
 		counts[v.status]++
 		fmt.Fprintf(&body, "%s: %s\n", v.e.name, v.status)
-		if v.status != "OK" || len(rows) < 200 {
-			clr := map[string]string{"OK": cGreen, "FAILED": cRed + cBold, "MISSING": cOrange, "ERROR": cRed}[v.status]
-			detail := ""
-			if v.status == "FAILED" {
-				detail = "expected " + trunc(v.e.hash, 20) + " got " + trunc(v.got, 20)
-			} else if v.status == "ERROR" {
-				detail = v.got
-			}
-			rows = append(rows, []string{color(v.status, clr), v.e.name, detail})
+		clr := map[string]string{"OK": cGreen, "FAILED": cRed + cBold, "MISSING": cOrange, "ERROR": cRed}[v.status]
+		detail := ""
+		if v.status == "FAILED" {
+			detail = "expected " + v.e.hash + " got " + v.got
+		} else if v.status == "ERROR" {
+			detail = v.got
 		}
+		rows = append(rows, []string{color(v.status, clr), v.e.name, detail})
 	}
-	var newFiles []string
+	var newFiles, unread []string
 	if findNew {
 		listed := map[string]bool{}
 		for _, e := range entries {
 			listed[filepath.ToSlash(filepath.Clean(e.name))] = true
 		}
 		manAbs, _ := filepath.Abs(manifest)
-		files, _, _ := walkTree(ctx, base, "")
+		files, problems, err := walkTree(ctx, base, "")
+		if err != nil {
+			return nil, err
+		}
+		unread = problems
 		for _, f := range files {
 			fAbs, _ := filepath.Abs(f.path)
 			if !listed[f.rel] && fAbs != manAbs {
@@ -358,15 +369,29 @@ func runVerify(ctx context.Context, manifest, base string, force *algo, findNew,
 	r.Add("Time", fmtDur(el))
 	bad := counts["FAILED"] + counts["MISSING"] + counts["ERROR"]
 	if bad == 0 {
-		r.AddHL("Result", fmt.Sprintf("ALL %d FILES VERIFIED", counts["OK"]))
+		r.AddHL("Result", fmt.Sprintf("ALL %d FILES VERIFIED", counts["OK"])+map[bool]string{true: fmt.Sprintf(" — %d NOT IN THE LIST", len(newFiles)), false: ""}[len(newFiles) > 0])
 	} else {
 		r.AddHL("Result", fmt.Sprintf("INTEGRITY PROBLEMS: %d of %d", bad, len(entries)))
 		r.exitCode = 1
 	}
 	r.SetTable([]string{"Status", "File", "Detail"}, rows)
-	if counts["OK"] > 200 {
-		r.Note("OK rows beyond the first 200 are hidden; every problem row is shown.")
+	r.colorRows = nil
+	good := 0
+	for _, row := range rows { // the screen shows every problem and the first good ones
+		if good++; stripANSI(row[0]) != "OK" {
+			good--
+		} else if good > 200 {
+			continue
+		}
+		r.colorRows = append(r.colorRows, []string{row[0], row[1], trunc(row[2], 60)})
 	}
+	if good > 200 {
+		r.Note("The screen shows the first 200 good files and every problem, a saved report all files.")
+	}
+	if findNew {
+		walkNotes(r, unread)
+	}
+	leftOut = nil
 	r.Copy = body.String()
 	return r, nil
 }
